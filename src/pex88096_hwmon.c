@@ -34,7 +34,7 @@
 #define TEMP_IDLE          0x000653e8
 #define TEMP_SAMPLE        0x200653e8
 #define SAMPLE_DELAY_MS    200
-#define CACHE_INTERVAL_MS  1000
+#define CACHE_INTERVAL_MS  30000
 
 struct pex_temp {
 	struct pci_dev *pdev;
@@ -43,7 +43,9 @@ struct pex_temp {
 	struct mutex lock;
 	u16 original_command;
 	bool suspended;
-	bool valid;
+	bool sampled;
+	bool fault;
+	int error;
 	unsigned long updated;
 	long temperature;
 };
@@ -55,24 +57,33 @@ static void mpt_write(struct pex_temp *data, unsigned int reg, u32 value)
 	readl(data->bar + MPT_ADDR_LOW);
 }
 
-static u32 axi_read(struct pex_temp *data, u32 address)
+/* Confirm the window points at this register before any data access. */
+static bool axi_select(struct pex_temp *data, u32 address)
 {
 	mpt_write(data, MPT_ADDR_LOW, address);
 	mpt_write(data, MPT_ADDR_HIGH, 0);
+	return readl(data->bar + MPT_ADDR_LOW) == address &&
+	       readl(data->bar + MPT_ADDR_HIGH) == 0;
+}
+
+static u32 axi_read(struct pex_temp *data, u32 address)
+{
+	if (!axi_select(data, address))
+		return U32_MAX;
 	return readl(data->bar + MPT_DATA);
 }
 
+/* Callers read the register back, which also catches a skipped write. */
 static void axi_write(struct pex_temp *data, u32 address, u32 value)
 {
-	mpt_write(data, MPT_ADDR_LOW, address);
-	mpt_write(data, MPT_ADDR_HIGH, 0);
-	mpt_write(data, MPT_DATA, value);
+	if (axi_select(data, address))
+		mpt_write(data, MPT_DATA, value);
 }
 
 /* Called under data->lock; restore the window on every exit after unlocking. */
 static int pex_sample(struct pex_temp *data)
 {
-	static const u32 sequence[] = { 4, 11, 2, 7, 13 };
+	static const u32 sequence[] = { 0, 4, 11, 2, 7, 13 };
 	u32 diagnostic, low, high, unlocked, status, control = 0;
 	u16 command;
 	bool sensor_changed = false;
@@ -93,6 +104,9 @@ static int pex_sample(struct pex_temp *data)
 		return -EBUSY;
 	low = readl(data->bar + MPT_ADDR_LOW);
 	high = readl(data->bar + MPT_ADDR_HIGH);
+	/* All-ones means the device stopped answering: never restore that. */
+	if (low == U32_MAX || high == U32_MAX)
+		return -ENODEV;
 	for (i = 0; i < ARRAY_SIZE(sequence); i++)
 		mpt_write(data, MPT_SEQUENCE, sequence[i]);
 	unlocked = readl(data->bar + MPT_DIAGNOSTIC);
@@ -100,19 +114,21 @@ static int pex_sample(struct pex_temp *data)
 	    ((unlocked ^ diagnostic) & ~MPT_UNLOCKED))
 		goto restore_window;
 	mpt_write(data, MPT_DIAGNOSTIC, unlocked | MPT_AXI_ACCESS);
-	if ((readl(data->bar + MPT_DIAGNOSTIC) &
-	     (MPT_UNLOCKED | MPT_AXI_ACCESS)) !=
-	    (MPT_UNLOCKED | MPT_AXI_ACCESS))
+	if (readl(data->bar + MPT_DIAGNOSTIC) != (unlocked | MPT_AXI_ACCESS))
 		goto restore_window;
 	if (axi_read(data, CCR_CHIP_ID) != 0xc0101000)
 		goto restore_window;
 	control = axi_read(data, TEMP_CONTROL);
 	/* Preserve firmware or another manager's sensor configuration. */
-	if (control != TEMP_IDLE) {
+	if (control != TEMP_IDLE && control != TEMP_SAMPLE) {
 		ret = -EBUSY;
 		goto restore_window;
 	}
 	sensor_changed = true;
+	if (control == TEMP_SAMPLE) {	/* left over from an interrupted sample */
+		control = TEMP_IDLE;
+		axi_write(data, TEMP_CONTROL, TEMP_IDLE);
+	}
 	axi_write(data, TEMP_CONTROL, TEMP_SAMPLE);
 	if (axi_read(data, TEMP_CONTROL) != TEMP_SAMPLE)
 		goto restore_window;
@@ -129,12 +145,15 @@ static int pex_sample(struct pex_temp *data)
 	data->temperature = DIV_ROUND_CLOSEST((long)(status & 0xffff) * 1000, 128);
 	ret = 0;
 restore_window:
-	if (pci_channel_offline(data->pdev))
+	/* A restore that cannot be confirmed stops all sampling until reload. */
+	if (pci_channel_offline(data->pdev)) {
+		data->fault = true;
 		return -ENODEV;
+	}
 	if (sensor_changed) {
 		axi_write(data, TEMP_CONTROL, control);
 		if (axi_read(data, TEMP_CONTROL) != control)
-			ret = -EIO;
+			data->fault = true;
 	}
 	mpt_write(data, MPT_ADDR_LOW, low);
 	mpt_write(data, MPT_ADDR_HIGH, high);
@@ -143,7 +162,11 @@ restore_window:
 	if (readl(data->bar + MPT_DIAGNOSTIC) != diagnostic ||
 	    readl(data->bar + MPT_ADDR_LOW) != low ||
 	    readl(data->bar + MPT_ADDR_HIGH) != high)
-		ret = -EIO;
+		data->fault = true;
+	if (data->fault) {
+		dev_err(&data->pdev->dev, "sensor state not restored, sampling stopped\n");
+		return -EIO;
+	}
 	return ret;
 }
 
@@ -164,16 +187,20 @@ static int pex_read(struct device *dev, enum hwmon_sensor_types type,
 		ret = -EAGAIN;
 		goto out;
 	}
-	if (!data->valid || time_after_eq(jiffies, data->updated +
-				msecs_to_jiffies(CACHE_INTERVAL_MS))) {
-		data->valid = false;
-		ret = pex_sample(data);
-		if (ret)
-			goto out;
-		data->updated = jiffies;
-		data->valid = true;
+	if (data->fault) {
+		ret = -EIO;
+		goto out;
 	}
-	*value = data->temperature;
+	/* Failures are cached too, so readers cannot hammer a sick device. */
+	if (!data->sampled || time_after_eq(jiffies, data->updated +
+				msecs_to_jiffies(CACHE_INTERVAL_MS))) {
+		data->error = pex_sample(data);
+		data->updated = jiffies;
+		data->sampled = true;
+	}
+	ret = data->error;
+	if (!ret)
+		*value = data->temperature;
 out:
 	mutex_unlock(&data->lock);
 	return ret;
@@ -235,7 +262,7 @@ static int pex_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = pci_read_config_word(pdev, PCI_COMMAND, &data->original_command);
 	if (ret)
 		return -EIO;
-	if (data->original_command & (PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER))
+	if (data->original_command & PCI_COMMAND_MASTER)
 		return -EBUSY;
 	ret = pci_enable_device_mem(pdev);
 	if (ret)
@@ -251,7 +278,7 @@ static int pex_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	ret = pex_sample(data);
 	if (ret)
 		goto unmap;
-	data->valid = true;
+	data->sampled = true;
 	data->updated = jiffies;
 	data->hwmon = hwmon_device_register_with_info(&pdev->dev, "pex88096",
 						     data, &pex_chip_info, NULL);
@@ -290,7 +317,7 @@ static int pex_suspend(struct device *dev)
 
 	mutex_lock(&data->lock);
 	data->suspended = true;
-	data->valid = false;
+	data->sampled = false;
 	mutex_unlock(&data->lock);
 	return 0;
 }
@@ -300,7 +327,7 @@ static int pex_resume(struct device *dev)
 	struct pex_temp *data = pci_get_drvdata(to_pci_dev(dev));
 
 	mutex_lock(&data->lock);
-	data->valid = false;
+	data->sampled = false;
 	data->suspended = false;
 	mutex_unlock(&data->lock);
 	return 0;

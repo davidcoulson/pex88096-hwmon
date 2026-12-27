@@ -1,0 +1,11 @@
+Package: pex88096-hwmon-dkms
+Version: @VERSION@
+Architecture: all
+Maintainer: local build <root@localhost>
+Section: kernel
+Priority: optional
+Depends: dkms (>= 3.0), make, gcc
+Recommends: linux-headers-amd64
+Description: Broadcom PEX88096 PCIe switch temperature sensor (DKMS)
+ Kernel driver that shows the die temperature of a PEX88096 rev B0 switch
+ through hwmon, so "sensors" can read it. DKMS rebuilds it for new kernels.

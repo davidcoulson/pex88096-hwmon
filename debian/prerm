@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+case "$1" in remove|upgrade|deconfigure)
+    modprobe -r pex88096_hwmon || true
+    if [ -n "$(dkms status -m pex88096-hwmon -v @VERSION@)" ]; then dkms remove -m pex88096-hwmon -v @VERSION@ --all; fi;;
+esac

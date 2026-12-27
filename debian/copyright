@@ -1,0 +1,3 @@
+pex88096_hwmon.c: by RiversJin, GPL-2.0-only (SPDX line in the file), with local safety fixes, from
+https://github.com/RiversJin/nixos/blob/19be9d101312c4fa2e0f3a677b7f5c1ccc724ac6/packages/pex88096-hwmon/pex88096_hwmon.c
+On Debian the licence text is in /usr/share/common-licenses/GPL-2.

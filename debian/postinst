@@ -1,0 +1,6 @@
+#!/bin/sh
+set -e
+if [ "$1" = configure ] || [ "$1" = abort-upgrade ]; then
+    /usr/lib/dkms/common.postinst pex88096-hwmon @VERSION@ /usr/share/pex88096-hwmon-dkms "" "$2"
+    modprobe pex88096_hwmon || true
+fi
