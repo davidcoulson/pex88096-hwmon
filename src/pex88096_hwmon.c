@@ -120,15 +120,11 @@ static int pex_sample(struct pex_temp *data)
 		goto restore_window;
 	control = axi_read(data, TEMP_CONTROL);
 	/* Preserve firmware or another manager's sensor configuration. */
-	if (control != TEMP_IDLE && control != TEMP_SAMPLE) {
+	if (control != TEMP_IDLE) {
 		ret = -EBUSY;
 		goto restore_window;
 	}
 	sensor_changed = true;
-	if (control == TEMP_SAMPLE) {	/* left over from an interrupted sample */
-		control = TEMP_IDLE;
-		axi_write(data, TEMP_CONTROL, TEMP_IDLE);
-	}
 	axi_write(data, TEMP_CONTROL, TEMP_SAMPLE);
 	if (axi_read(data, TEMP_CONTROL) != TEMP_SAMPLE)
 		goto restore_window;
@@ -145,7 +141,11 @@ static int pex_sample(struct pex_temp *data)
 	data->temperature = DIV_ROUND_CLOSEST((long)(status & 0xffff) * 1000, 128);
 	ret = 0;
 restore_window:
-	/* A restore that cannot be confirmed stops all sampling until reload. */
+	/*
+	 * A restore that cannot be confirmed stops all sampling. If the switch
+	 * was left changed, a reload refuses it too (MPT_UNSAFE_STATE and the
+	 * TEMP_IDLE check), so it is not sampled before a switch reset.
+	 */
 	if (pci_channel_offline(data->pdev)) {
 		data->fault = true;
 		return -ENODEV;

@@ -1,6 +1,10 @@
 #!/bin/sh
 set -e
-if [ "$1" = configure ] || [ "$1" = abort-upgrade ]; then
+case "$1" in configure|abort-upgrade|abort-remove|abort-deconfigure)
     /usr/lib/dkms/common.postinst pex88096-hwmon @VERSION@ /usr/share/pex88096-hwmon-dkms "" "$2"
     modprobe pex88096_hwmon || true
-fi
+    if ! grep -qsx pex88096 /sys/class/hwmon/hwmon*/name; then
+        echo "WARNING: pex88096-hwmon-dkms is installed but there is no temperature reading." >&2
+        echo "         Check that kernel headers are installed, then 'dkms status' and 'dmesg'." >&2
+    fi;;
+esac

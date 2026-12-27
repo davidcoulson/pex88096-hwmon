@@ -1,6 +1,6 @@
 # pex88096-hwmon
 
-Linux driver that reads the die temperature of a Broadcom PEX88096 PCIe switch and shows it in `sensors`. It comes as a Debian DKMS package, so it is rebuilt when the kernel is upgraded.
+Linux driver that reads the die temperature of a Broadcom PEX88096 PCIe switch and shows it in `sensors`. It comes as a Debian DKMS package, so it is rebuilt when the kernel is upgraded, as long as the matching kernel headers are installed (the `linux-headers-amd64` package takes care of that).
 
 ```
 pex88096-pci-3200
@@ -19,12 +19,14 @@ Tested on one card, on Debian 13 with kernel 6.12.122.
 
 ## Install
 
+Download the `.deb` from [Releases](https://github.com/davidcoulson/pex88096-hwmon/releases), or build it yourself with `./build.sh`. Then:
+
 ```
-sudo apt install dkms dpkg-dev linux-headers-amd64
-./build.sh
-sudo apt install ./pex88096-hwmon-dkms_*_all.deb
+sudo apt install linux-headers-amd64 ./pex88096-hwmon-dkms_*_all.deb
 sensors
 ```
+
+If the package installs but there is no reading, `sudo dmesg | grep pex88096` and `dkms status` show why.
 
 Remove it with `sudo apt remove pex88096-hwmon-dkms`.
 
@@ -32,11 +34,13 @@ Remove it with `sudo apt remove pex88096-hwmon-dkms`.
 
 Broadcom does not document this sensor publicly. The driver opens the switch's diagnostic register window for about 0.2 seconds per reading, changes one sensor register and puts it back. It cannot coordinate with the switch's own firmware or another management tool using the same window. Use it at your own risk.
 
-To keep this small, it takes at most one reading every 30 seconds. If it cannot confirm that it restored the switch's settings, it stops reading until the module is reloaded.
+To keep this small, it takes at most one reading every 30 seconds. If it cannot confirm that it restored the switch's settings, it stops reading. If they really were left changed, reloading the module does not help: it refuses to take readings until a reboot or power cycle resets the switch.
+
+It also refuses to run if something else has already changed the sensor register or opened the diagnostic window.
 
 ## Test
 
-`test/sim.sh` runs the sampling code against a simulated switch with faults injected. It needs only gcc, no hardware.
+`test/sim.sh` runs the sampling code against a simulated switch with faults injected: the switch going silent, or an address write getting lost, at every step of a reading. It needs only gcc, no hardware, and it does not cover loading, unloading or suspend.
 
 ## Credits
 
